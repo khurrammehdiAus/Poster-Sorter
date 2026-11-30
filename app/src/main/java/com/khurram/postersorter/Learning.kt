@@ -244,7 +244,7 @@ class Model(
         fun train(all: List<Sample>): Model? {
             if (all.isEmpty()) return null
             val dim = all.groupingBy { it.features.size }.eachCount().maxByOrNull { it.value }!!.key
-            val data = all.filter { it.features.size == dim && it.label in 0 until K }.takeLast(3000)
+            val data = all.filter { it.features.size == dim && it.label in 0 until K }.takeLast(1500)
             val keep = data.count { it.label == 0 }
             if (!ready(keep, data.size - keep)) return null
 
@@ -271,7 +271,7 @@ class Model(
             val grad = Array(K) { FloatArray(dim) }
             val gb = FloatArray(K)
             val z = FloatArray(K)
-            repeat(150) {
+            repeat(100) {
                 for (g in grad) g.fill(0f)
                 gb.fill(0f)
                 for (r in 0 until n) {

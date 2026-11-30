@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.PowerManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -163,6 +164,14 @@ fun App(vm: MainViewModel) {
             vm.message = null
         }
     }
+    vm.alert?.let { text ->
+        AlertDialog(
+            onDismissRequest = { vm.alert = null },
+            title = { Text("Something went wrong") },
+            text = { Text(text) },
+            confirmButton = { TextButton(onClick = { vm.alert = null }) { Text("OK") } },
+        )
+    }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         containerColor = MaterialTheme.colorScheme.background,
@@ -171,6 +180,7 @@ fun App(vm: MainViewModel) {
             when {
                 !vm.hasPermission -> PermissionScreen()
                 ScanEngine.running -> ScanningScreen(vm)
+                vm.preparing || ScanEngine.finished > ScanEngine.consumed -> PreparingScreen()
                 vm.phase == Phase.RESULTS -> ResultsScreen(vm)
                 else -> HomeScreen(vm)
             }
@@ -239,20 +249,63 @@ fun PermissionScreen() {
 fun HomeScreen(vm: MainViewModel) {
     val ctx = LocalContext.current
     var pickAlbums by remember { mutableStateOf(false) }
+    var siftAfterPicking by remember { mutableStateOf(false) }
     // Ask once to show a progress notification (Android 13+); sift either way.
     val notifyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         vm.startScan()
     }
-    val startSift = {
+    val launchSift = {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) notifyPermission.launch(Manifest.permission.POST_NOTIFICATIONS) else vm.startScan()
+    }
+    // The first time, ask which albums to sift before starting.
+    val startSift = {
+        if (!vm.hasChosenAlbums) {
+            siftAfterPicking = true
+            pickAlbums = true
+        } else launchSift()
     }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         BrandHeader()
+        if (vm.interrupted) {
+            Card(
+                Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFFFE3D9)),
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text(
+                        "Your last sift was interrupted before it finished — Android may have closed Siftly. " +
+                            "Tap Sift again: images already read are skipped, so it picks up where it left off.",
+                        color = Brand.Ink,
+                    )
+                    val power = ctx.getSystemService(PowerManager::class.java)
+                    if (!power.isIgnoringBatteryOptimizations(ctx.packageName)) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "To stop Android closing it during long sifts, let Siftly run in the background:",
+                            color = Brand.Ink,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        TextButton(onClick = {
+                            try {
+                                ctx.startActivity(
+                                    Intent(
+                                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                        Uri.parse("package:${ctx.packageName}"),
+                                    )
+                                )
+                            } catch (e: Exception) {
+                                ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            }
+                        }) { Text("Allow background sifting") }
+                    }
+                }
+            }
+        }
         Card(
             Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
@@ -268,10 +321,12 @@ fun HomeScreen(vm: MainViewModel) {
                         "images in ${vm.selectedAlbums.size} of ${vm.albums.size} albums",
                         style = MaterialTheme.typography.titleMedium,
                     )
-                    TextButton(
-                        onClick = { pickAlbums = true },
-                        contentPadding = PaddingValues(0.dp),
-                    ) { Text("Choose albums") }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { siftAfterPicking = false; pickAlbums = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Choose albums to sift") }
+                    Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Find duplicates", fontWeight = FontWeight.SemiBold)
@@ -313,14 +368,24 @@ fun HomeScreen(vm: MainViewModel) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
-    if (pickAlbums) AlbumPicker(vm, onDone = { pickAlbums = false })
+    if (pickAlbums) {
+        AlbumPicker(
+            vm,
+            confirmLabel = if (siftAfterPicking) "Sift these" else "Done",
+            onDone = { confirmed ->
+                pickAlbums = false
+                if (siftAfterPicking && confirmed && vm.imageCount > 0) launchSift()
+                siftAfterPicking = false
+            },
+        )
+    }
 }
 
 @Composable
-fun AlbumPicker(vm: MainViewModel, onDone: () -> Unit) {
+fun AlbumPicker(vm: MainViewModel, confirmLabel: String, onDone: (Boolean) -> Unit) {
     var chosen by remember { mutableStateOf(vm.selectedAlbums) }
     AlertDialog(
-        onDismissRequest = { vm.setAlbums(chosen); onDone() },
+        onDismissRequest = { onDone(false) },
         title = { Text("Albums to sift") },
         text = {
             Column {
@@ -354,7 +419,13 @@ fun AlbumPicker(vm: MainViewModel, onDone: () -> Unit) {
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { vm.setAlbums(chosen); onDone() }) { Text("Done") } },
+        confirmButton = {
+            TextButton(
+                onClick = { vm.setAlbums(chosen); onDone(true) },
+                enabled = chosen.isNotEmpty(),
+            ) { Text(confirmLabel) }
+        },
+        dismissButton = { TextButton(onClick = { onDone(false) }) { Text("Cancel") } },
     )
 }
 
@@ -396,6 +467,21 @@ fun LearningCard(vm: MainViewModel) {
             },
             dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("Cancel") } },
         )
+    }
+}
+
+@Composable
+fun PreparingScreen() {
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Image(painterResource(R.drawable.ic_logo), contentDescription = null, modifier = Modifier.size(88.dp))
+        Spacer(Modifier.height(20.dp))
+        Text("Preparing your results…", style = MaterialTheme.typography.titleLarge)
+        Spacer(Modifier.height(16.dp))
+        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
     }
 }
 

@@ -68,6 +68,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var undoCount by mutableIntStateOf(0)
     var busy by mutableStateOf(false)
     var message by mutableStateOf<String?>(null)
+    var alert by mutableStateOf<String?>(null)
+    var preparing by mutableStateOf(false)
+    var interrupted by mutableStateOf(prefs.getBoolean("siftInProgress", false))
+    val hasChosenAlbums: Boolean get() = prefs.contains("albums")
     var learned by mutableStateOf(mapOf<Category, Int>())
     var learningActive by mutableStateOf(false)
     val items = mutableStateListOf<Item>()
@@ -87,14 +91,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             snapshotFlow { ScanEngine.finished }.collect { n ->
                 if (n > ScanEngine.consumed) {
-                    ScanEngine.consumed = n
                     buildResults()
+                    ScanEngine.consumed = n
                 }
             }
         }
         viewModelScope.launch {
             snapshotFlow { ScanEngine.error }.collect { e ->
-                if (e != null) { message = e; ScanEngine.error = null }
+                if (e != null) {
+                    alert = e
+                    ScanEngine.error = null
+                    markSiftDone()
+                }
             }
         }
     }
@@ -135,8 +143,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit().putBoolean("findDuplicates", on).apply()
     }
 
+    private fun markSiftDone() {
+        interrupted = false
+        prefs.edit().putBoolean("siftInProgress", false).apply()
+    }
+
     fun startScan() {
         if (ScanEngine.running) return
+        interrupted = false
+        prefs.edit().putBoolean("siftInProgress", true).apply()
         viewModelScope.launch {
             items.clear()
             dupGroups.clear()
@@ -154,22 +169,41 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelScan() {
         ScanEngine.cancel()
+        markSiftDone()
         message = "Stopped. Images already read are remembered, so the next sift picks up quickly."
     }
 
     private suspend fun buildResults() {
+        preparing = true
+        try {
+            showResults()
+            markSiftDone()
+            ScanEngine.note?.let { message = it }
+        } catch (e: Throwable) {
+            alert = "Siftly finished reading your images but couldn't show the results " +
+                "(${e.javaClass.simpleName}: ${e.message ?: "no details"}). Please send this to Claude."
+            markSiftDone()
+        } finally {
+            preparing = false
+        }
+    }
+
+    private suspend fun showResults() {
         val files = ScanEngine.files
         val results = ScanEngine.results
 
         // Learn from the example folders, and carry over older choices.
+        // Training happens in the background after the results are on screen.
         var changed = false
-        for ((f, c) in ScanEngine.seeds) {
-            results[f.path]?.let { labels.put(f.name, Sample(c.ordinal, 1f, it.features)); changed = true }
+        withContext(Dispatchers.Default) {
+            for ((f, c) in ScanEngine.seeds) {
+                results[f.path]?.let { labels.put(f.name, Sample(c.ordinal, 1f, it.features)); changed = true }
+            }
+            for (f in files) {
+                results[f.path]?.let { if (labels.migrate(f.name, it.features)) changed = true }
+            }
         }
-        for (f in files) {
-            results[f.path]?.let { if (labels.migrate(f.name, it.features)) changed = true }
-        }
-        if (changed) retrain()
+        if (changed) viewModelScope.launch { retrain() }
 
         val m = model
         val built = withContext(Dispatchers.Default) {

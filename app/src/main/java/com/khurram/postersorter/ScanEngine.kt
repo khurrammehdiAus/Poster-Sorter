@@ -45,7 +45,10 @@ object ScanEngine {
     /** Goes up by one each time a sift finishes; the screen builds results when it changes. */
     var finished by mutableIntStateOf(0)
         private set
-    var consumed = 0
+    var consumed by mutableIntStateOf(0)
+
+    /** Set if duplicate finding failed; the rest of the results are still shown. */
+    var note by mutableStateOf<String?>(null)
 
     // Results of the last sift.
     var files: List<File> = emptyList()
@@ -66,6 +69,7 @@ object ScanEngine {
         results.clear()
         dupGroups = emptyList()
         error = null
+        note = null
         done = 0
         total = files.size + seeds.size
         stage = "Reading images"
@@ -152,10 +156,15 @@ object ScanEngine {
 
         if (findDuplicates) {
             main { stage = "Looking for duplicates" }
-            dupGroups = DupFinder.find(files, hashMap) { f ->
-                results[f.path]?.features?.let {
-                    if (it.size > Features.TEXT_DIMS) it.copyOfRange(Features.TEXT_DIMS, it.size) else null
+            dupGroups = try {
+                DupFinder.find(files, hashMap) { f ->
+                    results[f.path]?.features?.let {
+                        if (it.size > Features.TEXT_DIMS) it.copyOfRange(Features.TEXT_DIMS, it.size) else null
+                    }
                 }
+            } catch (e: Throwable) {
+                main { note = "Duplicates couldn't be checked this time (${e.javaClass.simpleName})." }
+                emptyList()
             }
         }
     }
